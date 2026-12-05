@@ -1,8 +1,11 @@
 name: astrbot_plugin_grouplog
-display_name: 加群日志
-desc: 记录群聊操作日志
-version: v0.0.6
+display_name: 入群记录
+desc: 记录群成员入群、退群与加群申请，支持查询、统计和邀请榜
+short_desc: 群成员入群审计与邀请统计
+version: v0.1.0
 author: 东经雨
-support_platforms: 
-  - aiocqhttp
 repo: https://github.com/Dong-Jing-Yu/astrbot_plugin_grouplog
+support_platforms:
+  - aiocqhttp
+category: utility
+astrbot_version: ">=4.9.2"

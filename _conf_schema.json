@@ -1,29 +1,68 @@
 {
-  "log": {
-    "description": "是否启用日志记录",
+  "admin_only": {
     "type": "bool",
+    "description": "查询指令仅管理员可用",
     "default": true,
-    "hint": "开启后才会记录群事件"
+    "hint": "管理员包括群主、群管理员，以及下方额外放行的 QQ 号"
   },
-  "event_types": {
-    "description": "选择要记录的事件类型",
+  "admin_ids": {
     "type": "list",
-    "options": [
-      "加群申请",
-      "进群事件",
-      "退群/踢出",
-      "管理员变动",
-      "禁言/解禁",
-      "消息撤回",
-      "精华消息",
-      "其他通知"
-      ],
-    "default": [
-      "加群申请",
-      "进群事件",
-      "退群/踢出"
-    ],
-
-    "hint": "勾选需要记录的事件类型，未勾选的事件将不会被记录"
+    "description": "额外管理员 QQ 号",
+    "default": [],
+    "hint": "不在群管理列表里、但允许查询的 QQ 号"
+  },
+  "page_size": {
+    "type": "int",
+    "description": "每页条数",
+    "default": 10,
+    "slider": {
+      "min": 5,
+      "max": 30,
+      "step": 1
+    }
+  },
+  "timezone": {
+    "type": "string",
+    "description": "时间展示时区",
+    "default": "Asia/Shanghai",
+    "hint": "填 local 表示跟随服务器本地时区"
+  },
+  "capture": {
+    "type": "object",
+    "description": "采集开关",
+    "collapsed": false,
+    "items": {
+      "join": {
+        "type": "bool",
+        "description": "记录入群（邀请/审批）",
+        "default": true
+      },
+      "leave": {
+        "type": "bool",
+        "description": "记录主动退群",
+        "default": true
+      },
+      "kick": {
+        "type": "bool",
+        "description": "记录被踢出",
+        "default": true
+      },
+      "application": {
+        "type": "bool",
+        "description": "记录加群申请与验证问答",
+        "default": true
+      }
+    }
+  },
+  "retention_days": {
+    "type": "int",
+    "description": "事件保留天数",
+    "default": 0,
+    "slider": {
+      "min": 0,
+      "max": 3650,
+      "step": 30
+    },
+    "hint": "0 表示永久保留；大于 0 时插件启动会清理更早的事件"
   }
 }
