@@ -14,7 +14,7 @@ from dataclasses import dataclass
 #   答案：写代码
 # 不同协议端/客户端可能只给其中一行，也可能完全没有。
 _QUESTION_RE = re.compile(r"^\s*问题\s*[:：]\s*(.*)$")
-_ANSWER_RE = re.compile(r"^\s*答案\s*[:：]\s*(.*)$")
+_ANSWER_RE = re.compile(r"^\s*(?:答案|回答)\s*[:：]\s*(.*)$")
 
 _VALID_INCREASE_SUBTYPES = {"approve", "invite"}
 _VALID_DECREASE_SUBTYPES = {"leave", "kick"}
@@ -40,9 +40,21 @@ class NormalizedEvent:
 
 
 def _as_id(value) -> str:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return ""
-    return str(value).strip()
+    text = str(value).strip()
+    return "" if text == "0" else text
+
+
+def _parse_ts(raw_ts, now: int | None) -> int:
+    fallback = int(now if now is not None else time.time())
+    if isinstance(raw_ts, bool):
+        return fallback
+    try:
+        ts = int(raw_ts)
+    except (TypeError, ValueError):
+        return fallback
+    return ts if ts > 0 else fallback
 
 
 def parse_comment(comment: str) -> tuple[str, str]:
@@ -76,11 +88,7 @@ def parse_aiocqhttp(raw, now: int | None = None) -> NormalizedEvent | None:
     if not group_id or not user_id:
         return None
 
-    timestamp = raw.get("time")
-    try:
-        ts = int(timestamp)
-    except (TypeError, ValueError):
-        ts = int(now if now is not None else time.time())
+    ts = _parse_ts(raw.get("time"), now)
 
     if post_type == "request":
         if raw.get("request_type") != "group" or raw.get("sub_type") != "add":
@@ -97,7 +105,7 @@ def parse_aiocqhttp(raw, now: int | None = None) -> NormalizedEvent | None:
             comment=comment,
             question=question,
             answer=answer,
-            flag=str(raw.get("flag") or ""),
+            flag=str(raw.get("flag") or "").strip(),
         )
 
     if post_type != "notice":
@@ -105,9 +113,9 @@ def parse_aiocqhttp(raw, now: int | None = None) -> NormalizedEvent | None:
 
     notice_type = raw.get("notice_type")
     operator_id = _as_id(raw.get("operator_id")) or None
+    sub_type = str(raw.get("sub_type") or "").strip()
 
     if notice_type == "group_increase":
-        sub_type = _as_id(raw.get("sub_type"))
         if sub_type not in _VALID_INCREASE_SUBTYPES:
             return None
         # 邀请入群时 operator 是邀请人；审批入群时 operator 是审批管理员。
@@ -122,7 +130,6 @@ def parse_aiocqhttp(raw, now: int | None = None) -> NormalizedEvent | None:
         )
 
     if notice_type == "group_decrease":
-        sub_type = _as_id(raw.get("sub_type"))
         if sub_type not in _VALID_DECREASE_SUBTYPES:
             return None
         return NormalizedEvent(

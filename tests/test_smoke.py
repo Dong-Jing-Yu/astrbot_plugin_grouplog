@@ -14,7 +14,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from grouplog.collector import NormalizedEvent, parse_aiocqhttp, parse_comment
-from grouplog.format import fmt_duration, render_invite, render_person, render_records
+from grouplog.format import (
+    fmt_duration,
+    render_applications,
+    render_invite,
+    render_person,
+    render_records,
+)
 from grouplog.store import Store
 
 
@@ -27,6 +33,11 @@ def test_parse_comment() -> None:
     question, answer = parse_comment("  答案 ： 朋友推荐 ")
     assert question == ""
     assert answer == "朋友推荐"
+
+    # 兼容「回答」关键字
+    question, answer = parse_comment("问题：暗号\r\n回答：天王盖地虎")
+    assert question == "暗号"
+    assert answer == "天王盖地虎"
 
     # 完全不是问答格式
     assert parse_comment("随便写点什么") == ("", "")
@@ -97,7 +108,7 @@ def test_parse_events() -> None:
     assert application.answer == "芝麻开门"
     assert application.flag == "abc123"
 
-    # 群消息、禁言等应当被忽略
+    # 群消息、禁言以及无效 ID 应当被忽略
     assert parse_aiocqhttp({"post_type": "message"}) is None
     assert (
         parse_aiocqhttp(
@@ -105,12 +116,73 @@ def test_parse_events() -> None:
         )
         is None
     )
+    assert (
+        parse_aiocqhttp(
+            {
+                "post_type": "notice",
+                "notice_type": "group_increase",
+                "sub_type": "invite",
+                "group_id": 0,
+                "user_id": 123456789,
+            }
+        )
+        is None
+    )
+    assert (
+        parse_aiocqhttp(
+            {
+                "post_type": "notice",
+                "notice_type": "group_increase",
+                "sub_type": "invite",
+                "group_id": 987654321,
+                "user_id": "0",
+            }
+        )
+        is None
+    )
+
+    # operator_id=0 应归一化为 None，非法时间戳应回退 now
+    fallback_ev = parse_aiocqhttp(
+        {
+            "post_type": "notice",
+            "notice_type": "group_increase",
+            "sub_type": "approve",
+            "group_id": 987654321,
+            "user_id": 123456789,
+            "operator_id": 0,
+            "time": 0,
+        },
+        now=1700001234,
+    )
+    assert fallback_ev is not None
+    assert fallback_ev.operator_id is None
+    assert fallback_ev.ts == 1700001234
 
 
 def test_format() -> None:
     assert fmt_duration(30) == "不到 1 分钟"
     assert fmt_duration(3600) == "1 小时"
     assert fmt_duration(90000) == "1 天 1 小时"
+
+    app_text = render_applications(
+        [
+            {
+                "user_id": "444444444",
+                "created_at": 1700000000,
+                "status": "pending",
+                "question": "问题\r\n换行",
+                "answer": "回答   空格",
+            }
+        ],
+        page=1,
+        pages=1,
+        total=1,
+        pending=1,
+        nicknames={"444444444": "老成员"},
+    )
+    assert "老成员(444444444)" in app_text
+    assert "\r" not in app_text
+    assert "问题 换行" in app_text and "回答 空格" in app_text
 
 
 async def test_store() -> None:
@@ -216,6 +288,22 @@ async def test_store() -> None:
         stats = await store.member_stats(platform, group, 0)
         assert stats == {"join": 3, "leave": 1}, stats
 
+        # 乱序到达的中间入群事件：不能把已退群状态重新打开
+        stale_join = NormalizedEvent(
+            kind="join",
+            user_id="123456789",
+            group_id=group,
+            ts=base + 150,
+            sub_type="invite",
+            operator_id="111111111",
+            source="invite",
+        )
+        assert await store.record(platform, stale_join, None, None) is True
+        state = await store.member(platform, group, "123456789")
+        assert state is not None
+        assert state["joined_at"] == base + 150
+        assert state["left_at"] == base + 200
+
         # 保留期为 0 不清理事件
         removed, _ = await store.prune(0)
         assert removed == 0
@@ -243,6 +331,55 @@ async def test_store() -> None:
             )
             == 1
         )
+        # 相同昵称、card 为 None 时不应重复算作变更
+        assert (
+            await store.refresh_member_nicknames(
+                platform, group, [("333333333", "李四改", None)]
+            )
+            == 0
+        )
+        # 更新群名片后，card 为 None 也不应误报变更
+        assert (
+            await store.refresh_member_nicknames(
+                platform, group, [("333333333", "李四改", "名片A")]
+            )
+            == 1
+        )
+        assert (
+            await store.refresh_member_nicknames(
+                platform, group, [("333333333", "李四改", None)]
+            )
+            == 0
+        )
+
+        # 乱序到达的旧退群事件不应把当前在群成员覆盖成已退群
+        late_leave = NormalizedEvent(
+            kind="leave",
+            user_id="333333333",
+            group_id=group,
+            ts=base + 200,
+            sub_type="leave",
+            source="leave",
+        )
+        assert await store.record(platform, late_leave, None, None) is True
+        reordered_state = await store.member(platform, group, "333333333")
+        assert reordered_state is not None
+        assert reordered_state["left_at"] is None
+        assert reordered_state["leave_count"] == 1
+
+        # 无昵称事件也能回退展示成员表里的 card
+        no_nick_join = NormalizedEvent(
+            kind="join",
+            user_id="333333333",
+            group_id=group,
+            ts=base + 600,
+            sub_type="approve",
+            operator_id="222222222",
+            source="approve",
+        )
+        assert await store.record(platform, no_nick_join, None, None) is True
+        latest_joins = await store.recent_joins(platform, group, 1, 0)
+        assert latest_joins and latest_joins[0].get("member_card") == "名片A"
 
         person = render_person(
             "123456789",

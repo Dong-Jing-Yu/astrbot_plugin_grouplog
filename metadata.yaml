@@ -2,7 +2,7 @@ name: astrbot_plugin_grouplog
 display_name: 入群记录
 desc: 记录群成员入群、退群与加群申请，支持查询、统计和邀请榜
 short_desc: 群成员入群审计与邀请统计
-version: v0.1.0
+version: v0.1.1
 author: 东经雨
 repo: https://github.com/Dong-Jing-Yu/astrbot_plugin_grouplog
 support_platforms:

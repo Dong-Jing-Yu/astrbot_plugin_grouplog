@@ -39,6 +39,8 @@ CREATE INDEX IF NOT EXISTS ix_events_group_user
   ON events(platform, group_id, user_id, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_events_invite
   ON events(platform, group_id, kind, source, ts);
+CREATE INDEX IF NOT EXISTS ix_events_group_kind_ts
+  ON events(platform, group_id, kind, ts DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS members (
   platform     TEXT NOT NULL,
@@ -201,11 +203,23 @@ class Store:
             VALUES (?, ?, ?, ?, NULL, ?, NULL, 1, 0, 0, ?, ?, ?)
             ON CONFLICT(platform, group_id, user_id) DO UPDATE SET
               nickname    = COALESCE(excluded.nickname, members.nickname),
-              joined_at   = excluded.joined_at,
-              left_at     = NULL,
+              joined_at   = CASE
+                              WHEN excluded.joined_at >= COALESCE(members.joined_at, 0)
+                              THEN excluded.joined_at ELSE members.joined_at
+                            END,
+              left_at     = CASE
+                              WHEN excluded.joined_at >= COALESCE(members.left_at, 0)
+                              THEN NULL ELSE members.left_at
+                            END,
               join_count  = members.join_count + 1,
-              inviter_id  = excluded.inviter_id,
-              source      = excluded.source,
+              inviter_id  = CASE
+                              WHEN excluded.joined_at >= COALESCE(members.joined_at, 0)
+                              THEN excluded.inviter_id ELSE members.inviter_id
+                            END,
+              source      = CASE
+                              WHEN excluded.joined_at >= COALESCE(members.joined_at, 0)
+                              THEN excluded.source ELSE members.source
+                            END,
               updated_at  = excluded.updated_at
             """,
             (
@@ -237,7 +251,11 @@ class Store:
             VALUES (?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, NULL, ?, ?)
             ON CONFLICT(platform, group_id, user_id) DO UPDATE SET
               nickname     = COALESCE(excluded.nickname, members.nickname),
-              left_at      = excluded.left_at,
+              left_at      = CASE
+                               WHEN excluded.left_at >= COALESCE(members.joined_at, 0)
+                                AND excluded.left_at >= COALESCE(members.left_at, 0)
+                               THEN excluded.left_at ELSE members.left_at
+                             END,
               leave_count  = members.leave_count + excluded.leave_count,
               kicked_count = members.kicked_count + excluded.kicked_count,
               updated_at   = excluded.updated_at
@@ -313,7 +331,7 @@ class Store:
                   SELECT id FROM applications
                   WHERE platform=? AND group_id=? AND user_id=?
                     AND status='pending' AND created_at >= ?
-                  ORDER BY created_at DESC LIMIT 1
+                  ORDER BY created_at DESC, id DESC LIMIT 1
                 )
                 """,
                 (ts, handled_by, platform, group_id, user_id, ts - 604800),
@@ -335,27 +353,54 @@ class Store:
         group_id: str,
         members: list[tuple[str, str | None, str | None]],
     ) -> int:
+        if not members:
+            return 0
         now = int(time.time())
-        changed = 0
         with self._lock:
             try:
-                for user_id, nickname, card in members:
-                    if not nickname and not card:
-                        continue
-                    row = self._conn.execute(
+                if len(members) == 1:
+                    target_uid = str(members[0][0])
+                    existing_rows = self._conn.execute(
                         """
-                        SELECT nickname, card FROM members
+                        SELECT user_id, nickname, card FROM members
                         WHERE platform=? AND group_id=? AND user_id=?
                         """,
-                        (platform, group_id, user_id),
-                    ).fetchone()
-                    if (
-                        row is not None
-                        and row["nickname"] == nickname
-                        and row["card"] == card
-                    ):
+                        (platform, group_id, target_uid),
+                    ).fetchall()
+                else:
+                    existing_rows = self._conn.execute(
+                        """
+                        SELECT user_id, nickname, card FROM members
+                        WHERE platform=? AND group_id=?
+                        """,
+                        (platform, group_id),
+                    ).fetchall()
+
+                existing = {
+                    str(row["user_id"]): (row["nickname"], row["card"])
+                    for row in existing_rows
+                }
+                updates: list[tuple[str, str, str, str | None, str | None, int]] = []
+                for user_id, nickname, card in members:
+                    uid = str(user_id or "").strip()
+                    norm_nick = (nickname or "").strip() or None
+                    norm_card = (card or "").strip() or None
+                    if not uid or (not norm_nick and not norm_card):
                         continue
-                    self._conn.execute(
+                    prev = existing.get(uid)
+                    if prev is not None:
+                        prev_nick, prev_card = prev
+                        new_nick = norm_nick if norm_nick is not None else prev_nick
+                        new_card = norm_card if norm_card is not None else prev_card
+                        if new_nick == prev_nick and new_card == prev_card:
+                            continue
+                    else:
+                        new_nick, new_card = norm_nick, norm_card
+                    existing[uid] = (new_nick, new_card)
+                    updates.append((platform, group_id, uid, norm_nick, norm_card, now))
+
+                if updates:
+                    self._conn.executemany(
                         """
                         INSERT INTO members
                           (platform, group_id, user_id, nickname, card, updated_at)
@@ -365,11 +410,10 @@ class Store:
                           card     = COALESCE(excluded.card, members.card),
                           updated_at = excluded.updated_at
                         """,
-                        (platform, group_id, user_id, nickname, card, now),
+                        updates,
                     )
-                    changed += 1
                 self._conn.commit()
-                return changed
+                return len(updates)
             except Exception:
                 self._conn.rollback()
                 raise
@@ -383,45 +427,12 @@ class Store:
         card: str | None,
     ) -> bool:
         """更新成员昵称；返回是否有变化。"""
-        return await asyncio.to_thread(
-            self._refresh_nickname_sync, platform, group_id, user_id, nickname, card
-        )
-
-    def _refresh_nickname_sync(
-        self,
-        platform: str,
-        group_id: str,
-        user_id: str,
-        nickname: str | None,
-        card: str | None,
-    ) -> bool:
-        if not nickname and not card:
-            return False
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT nickname, card FROM members
-                WHERE platform=? AND group_id=? AND user_id=?
-                """,
-                (platform, group_id, user_id),
-            ).fetchone()
-            if row is not None and row["nickname"] == nickname and row["card"] == card:
-                self._conn.commit()
-                return False
-            self._conn.execute(
-                """
-                INSERT INTO members
-                  (platform, group_id, user_id, nickname, card, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(platform, group_id, user_id) DO UPDATE SET
-                  nickname = COALESCE(excluded.nickname, members.nickname),
-                  card     = COALESCE(excluded.card, members.card),
-                  updated_at = excluded.updated_at
-                """,
-                (platform, group_id, user_id, nickname, card, int(time.time())),
+        return (
+            await self.refresh_member_nicknames(
+                platform, group_id, [(user_id, nickname, card)]
             )
-            self._conn.commit()
-            return True
+            > 0
+        )
 
     # ------------------------------------------------------------------ 查询
 
@@ -453,7 +464,7 @@ class Store:
             rows = self._conn.execute(
                 """
                 SELECT e.user_id, e.nickname, e.source, e.operator_id, e.ts,
-                       m.nickname AS member_nickname
+                       m.card AS member_card, m.nickname AS member_nickname
                 FROM events e
                 LEFT JOIN members m
                   ON m.platform=e.platform AND m.group_id=e.group_id
@@ -498,7 +509,7 @@ class Store:
                 SELECT kind, sub_type, operator_id, ts FROM events
                 WHERE platform=? AND group_id=? AND user_id=?
                   AND kind IN ('join', 'leave', 'kick')
-                ORDER BY ts DESC LIMIT ?
+                ORDER BY ts DESC, id DESC LIMIT ?
                 """,
                 (platform, group_id, user_id, limit),
             ).fetchall()
@@ -582,23 +593,26 @@ class Store:
     def _nicknames_for_sync(
         self, platform: str, group_id: str, user_ids: list[str]
     ) -> dict[str, str]:
-        unique = list({str(uid) for uid in user_ids if uid})
+        unique = list({str(uid) for uid in user_ids if uid and str(uid) != "0"})
         if not unique:
             return {}
-        placeholders = ",".join("?" for _ in unique)
-        with self._lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT user_id, nickname, card FROM members
-                WHERE platform=? AND group_id=? AND user_id IN ({placeholders})
-                """,
-                (platform, group_id, *unique),
-            ).fetchall()
         result: dict[str, str] = {}
-        for row in rows:
-            name = str(row["card"] or row["nickname"] or "").strip()
-            if name:
-                result[str(row["user_id"])] = name
+        chunk_size = 500
+        with self._lock:
+            for idx in range(0, len(unique), chunk_size):
+                chunk = unique[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT user_id, nickname, card FROM members
+                    WHERE platform=? AND group_id=? AND user_id IN ({placeholders})
+                    """,
+                    (platform, group_id, *chunk),
+                ).fetchall()
+                for row in rows:
+                    name = str(row["card"] or row["nickname"] or "").strip()
+                    if name:
+                        result[str(row["user_id"])] = name
         return result
 
     async def known_nickname(
@@ -641,7 +655,7 @@ class Store:
                 """
                 SELECT * FROM applications
                 WHERE platform=? AND group_id=?
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
                 (platform, group_id, limit, offset),
@@ -681,22 +695,26 @@ class Store:
         now = int(time.time())
         event_removed = 0
         with self._lock:
-            if retention_days > 0:
-                event_cutoff = now - retention_days * 86400
-                cursor = self._conn.execute(
-                    "DELETE FROM events WHERE ts < ?", (event_cutoff,)
+            try:
+                if retention_days > 0:
+                    event_cutoff = now - retention_days * 86400
+                    cursor = self._conn.execute(
+                        "DELETE FROM events WHERE ts < ?", (event_cutoff,)
+                    )
+                    event_removed = int(cursor.rowcount or 0)
+                app_cutoff = now - max(1, pending_days) * 86400
+                app_cursor = self._conn.execute(
+                    """
+                    UPDATE applications SET status='expired'
+                    WHERE status='pending' AND created_at < ?
+                    """,
+                    (app_cutoff,),
                 )
-                event_removed = int(cursor.rowcount or 0)
-            app_cutoff = now - max(1, pending_days) * 86400
-            app_cursor = self._conn.execute(
-                """
-                UPDATE applications SET status='expired'
-                WHERE status='pending' AND created_at < ?
-                """,
-                (app_cutoff,),
-            )
-            self._conn.commit()
-            return event_removed, int(app_cursor.rowcount or 0)
+                self._conn.commit()
+                return event_removed, max(0, int(app_cursor.rowcount or 0))
+            except Exception:
+                self._conn.rollback()
+                raise
 
     async def close(self) -> None:
         await asyncio.to_thread(self._close_sync)

@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, tzinfo
 
 _STATUS_TEXT = {"pending": "待处理", "approved": "已入群", "expired": "已过期"}
 _KIND_TEXT = {"join": "入群", "leave": "退群", "kick": "被踢"}
 
 
-def fmt_ts(ts: int, tz) -> str:
+def _compact_text(text: str | None, limit: int) -> str:
+    cleaned = " ".join(str(text or "").split())
+    if len(cleaned) > limit:
+        return cleaned[:limit] + "…"
+    return cleaned
+
+
+def fmt_ts(ts: int | None, tz: tzinfo | None) -> str:
     try:
         moment = datetime.fromtimestamp(int(ts), tz)
     except (TypeError, ValueError, OSError, OverflowError):
@@ -63,7 +70,7 @@ def render_records(
     pages: int,
     total: int,
     offset: int,
-    tz,
+    tz: tzinfo | None,
     nicknames: dict[str, str],
 ) -> str:
     if not rows:
@@ -71,7 +78,11 @@ def render_records(
 
     lines = [f"📋 入群记录（第 {page}/{pages} 页，共 {total} 条）"]
     for index, row in enumerate(rows, start=offset + 1):
-        nick = row.get("nickname") or row.get("member_nickname")
+        nick = (
+            row.get("nickname")
+            or row.get("member_card")
+            or row.get("member_nickname")
+        )
         lines.append(
             f"{index}. {name_of(row.get('user_id'), nick)} · "
             f"{fmt_ts(row.get('ts'), tz)}"
@@ -95,7 +106,7 @@ def render_person(
     state: dict | None,
     events: list[dict],
     *,
-    tz,
+    tz: tzinfo | None,
     nicknames: dict[str, str],
     now_ts: int,
 ) -> str:
@@ -120,7 +131,7 @@ def render_person(
 
     if joined_at:
         inviter = state.get("inviter_id")
-        if inviter:
+        if inviter and str(inviter) != "0":
             source = state.get("source")
             label = {"invite": "邀请", "approve": "审批"}.get(
                 str(source), "邀请/审批"
@@ -140,15 +151,16 @@ def render_person(
             kind = str(event.get("kind"))
             label = _KIND_TEXT.get(kind, kind)
             detail = ""
+            operator_id = event.get("operator_id")
+            valid_op = operator_id and str(operator_id) != "0"
             if kind == "join":
                 sub_type = event.get("sub_type")
-                operator_id = event.get("operator_id")
-                if sub_type == "invite":
-                    detail = f"（邀请：{name_of(operator_id, nicknames.get(operator_id or ''))}）"
-                elif sub_type == "approve":
-                    detail = f"（审批：{name_of(operator_id, nicknames.get(operator_id or ''))}）"
-            elif kind == "kick":
-                detail = f"（操作人：{name_of(event.get('operator_id'), nicknames.get(event.get('operator_id') or ''))}）"
+                if sub_type == "invite" and valid_op:
+                    detail = f"（邀请：{name_of(operator_id, nicknames.get(str(operator_id)))}）"
+                elif sub_type == "approve" and valid_op:
+                    detail = f"（审批：{name_of(operator_id, nicknames.get(str(operator_id)))}）"
+            elif kind == "kick" and valid_op:
+                detail = f"（操作人：{name_of(operator_id, nicknames.get(str(operator_id)))}）"
             lines.append(f"{fmt_ts(event.get('ts'), tz)}  {label}{detail}")
     return "\n".join(lines)
 
@@ -207,35 +219,33 @@ def render_applications(
     total: int,
     pending: int,
     offset: int = 0,
-    tz,
+    tz: tzinfo | None = None,
+    nicknames: dict[str, str] | None = None,
 ) -> str:
     if not rows:
         return "📝 还没有加群申请记录。"
 
+    nick_map = nicknames or {}
     lines = [
         f"📝 加群申请（第 {page}/{pages} 页，共 {total} 条 · 待处理 {pending}）"
     ]
     for index, row in enumerate(rows, start=offset + 1):
         status = _STATUS_TEXT.get(str(row.get("status")), str(row.get("status")))
+        uid = str(row.get("user_id") or "")
+        display_name = name_of(uid, row.get("nickname") or nick_map.get(uid))
         lines.append(
-            f"{index}. QQ{row.get('user_id')} · "
+            f"{index}. {display_name} · "
             f"{fmt_ts(row.get('created_at'), tz)} · {status}"
         )
-        question = (row.get("question") or "").replace("\n", " ").strip()
-        answer = (row.get("answer") or "").replace("\n", " ").strip()
+        question = _compact_text(row.get("question"), 40)
+        answer = _compact_text(row.get("answer"), 40)
         if question or answer:
-            if len(question) > 40:
-                question = question[:40] + "…"
-            if len(answer) > 40:
-                answer = answer[:40] + "…"
             detail = "问题：" + (question or "（空）")
             if answer:
                 detail += " ｜ 答案：" + answer
             lines.append("   " + detail)
         elif row.get("comment"):
-            comment = str(row["comment"]).replace("\n", " ").strip()
-            if len(comment) > 60:
-                comment = comment[:60] + "…"
+            comment = _compact_text(row.get("comment"), 60)
             lines.append("   验证消息：" + comment)
         else:
             lines.append("   （无验证消息）")

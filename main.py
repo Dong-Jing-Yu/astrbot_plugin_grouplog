@@ -16,6 +16,11 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import At
 from astrbot.api.star import Context, Star, register
 
+try:
+    from astrbot.api.star import StarTools
+except ImportError:  # pragma: no cover - 兼容旧版 AstrBot
+    StarTools = None  # type: ignore[assignment]
+
 from .grouplog.collector import NormalizedEvent, parse_aiocqhttp
 from .grouplog.format import (
     render_applications,
@@ -26,11 +31,6 @@ from .grouplog.format import (
     render_stats,
 )
 from .grouplog.store import Store
-
-try:  # AstrBot >= 4.30
-    from astrbot.api.util import get_astrbot_data_path
-except ImportError:  # AstrBot < 4.30
-    from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 PLUGIN_NAME = "astrbot_plugin_grouplog"
 PLATFORM = "aiocqhttp"
@@ -57,7 +57,7 @@ def _api_id(value):
     PLUGIN_NAME,
     "东经雨",
     "记录群成员入群、退群、加群申请，支持查询、统计与邀请榜",
-    "0.1.0",
+    "0.1.1",
 )
 class GroupLogPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -101,6 +101,7 @@ class GroupLogPlugin(Star):
         self._data_dir: Path | None = None
         self._nickname_cache: dict[tuple[str, str], tuple[str, float]] = {}
         self._role_cache: dict[tuple[str, str], tuple[str, float]] = {}
+        self._reconciling_groups: set[str] = set()
 
     # ------------------------------------------------------------ 生命周期
 
@@ -115,12 +116,22 @@ class GroupLogPlugin(Star):
             logger.warning("时区 %s 无法识别，回退到服务器本地时区", cleaned)
             return None
 
+    def _resolve_data_dir(self) -> Path:
+        plugin_name = getattr(self, "name", None) or PLUGIN_NAME
+        if StarTools is not None:
+            try:
+                return Path(StarTools.get_data_dir(plugin_name))
+            except Exception:
+                pass
+        try:  # AstrBot >= 4.30
+            from astrbot.api.util import get_astrbot_data_path
+        except ImportError:  # AstrBot < 4.30
+            from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+        return Path(str(get_astrbot_data_path())) / "plugin_data" / plugin_name
+
     def _get_store(self) -> Store:
         if self._store is None:
-            plugin_name = getattr(self, "name", None) or PLUGIN_NAME
-            self._data_dir = (
-                Path(str(get_astrbot_data_path())) / "plugin_data" / plugin_name
-            )
+            self._data_dir = self._resolve_data_dir()
             self._store = Store(self._data_dir / "records.db")
         return self._store
 
@@ -138,6 +149,9 @@ class GroupLogPlugin(Star):
             logger.exception("入群记录插件初始化失败，将在首次事件时重试")
 
     async def terminate(self) -> None:
+        self._nickname_cache.clear()
+        self._role_cache.clear()
+        self._reconciling_groups.clear()
         if self._store is not None:
             try:
                 await self._store.close()
@@ -209,13 +223,42 @@ class GroupLogPlugin(Star):
             return self.capture_application
         return False
 
+    @staticmethod
+    def _cache_get(
+        cache: dict[tuple[str, str], tuple[str, float]],
+        key: tuple[str, str],
+    ) -> str | None:
+        cached = cache.get(key)
+        if not cached:
+            return None
+        if cached[1] > time.time():
+            return cached[0]
+        cache.pop(key, None)
+        return None
+
+    @staticmethod
+    def _cache_set(
+        cache: dict[tuple[str, str], tuple[str, float]],
+        key: tuple[str, str],
+        value: str,
+        ttl: float,
+    ) -> None:
+        now = time.time()
+        if len(cache) >= 2000:
+            expired = [k for k, (_, exp) in cache.items() if exp <= now]
+            for k in expired:
+                cache.pop(k, None)
+            if len(cache) >= 2000:
+                cache.clear()
+        cache[key] = (value, now + ttl)
+
     async def _resolve_nickname(
         self, event: AstrMessageEvent, group_id: str, user_id: str
     ) -> str | None:
         key = (group_id, user_id)
-        cached = self._nickname_cache.get(key)
-        if cached and cached[1] > time.time():
-            return cached[0]
+        cached = self._cache_get(self._nickname_cache, key)
+        if cached is not None:
+            return cached
 
         nickname = None
         info = await self._call_api(
@@ -235,9 +278,7 @@ class GroupLogPlugin(Star):
             except Exception:
                 nickname = None
         if nickname:
-            if len(self._nickname_cache) > 2000:
-                self._nickname_cache.clear()
-            self._nickname_cache[key] = (nickname, time.time() + 600)
+            self._cache_set(self._nickname_cache, key, nickname, 600)
         return nickname
 
     async def _call_api(
@@ -266,7 +307,7 @@ class GroupLogPlugin(Star):
     async def _is_allowed(self, event: AstrMessageEvent) -> bool:
         if not self.admin_only:
             return True
-        sender_id = event.get_sender_id()
+        sender_id = str(event.get_sender_id() or "").strip()
         if sender_id and sender_id in self.admin_ids:
             return True
         try:
@@ -274,7 +315,7 @@ class GroupLogPlugin(Star):
                 return True
         except Exception:
             pass
-        group_id = event.get_group_id()
+        group_id = str(event.get_group_id() or "").strip()
         if not group_id or not sender_id:
             return False
         return await self._group_role(event, group_id, sender_id) in ("owner", "admin")
@@ -283,9 +324,9 @@ class GroupLogPlugin(Star):
         self, event: AstrMessageEvent, group_id: str, user_id: str
     ) -> str:
         key = (group_id, user_id)
-        cached = self._role_cache.get(key)
-        if cached and cached[1] > time.time():
-            return cached[0]
+        cached = self._cache_get(self._role_cache, key)
+        if cached is not None:
+            return cached
         info = await self._call_api(
             event,
             "get_group_member_info",
@@ -295,10 +336,18 @@ class GroupLogPlugin(Star):
         )
         role = str(info.get("role") or "") if isinstance(info, dict) else ""
         if role:
-            if len(self._role_cache) > 2000:
-                self._role_cache.clear()
-            self._role_cache[key] = (role, time.time() + 300)
+            self._cache_set(self._role_cache, key, role, 300)
         return role
+
+    async def _require_group_admin(
+        self, event: AstrMessageEvent
+    ) -> tuple[str | None, str | None]:
+        if not await self._is_allowed(event):
+            return None, self._denied_text()
+        group_id = str(event.get_group_id() or "").strip()
+        if not group_id:
+            return None, "这个指令只能在群聊里使用。"
+        return group_id, None
 
     @staticmethod
     def _denied_text() -> str:
@@ -309,12 +358,9 @@ class GroupLogPlugin(Star):
     @filter.command("入群记录", alias={"群记录"})
     async def cmd_records(self, event: AstrMessageEvent):
         """查询本群最近入群，或某个成员的入群/退群履历。"""
-        if not await self._is_allowed(event):
-            yield event.plain_result(self._denied_text())
-            return
-        group_id = event.get_group_id()
+        group_id, err = await self._require_group_admin(event)
         if not group_id:
-            yield event.plain_result("这个指令只能在群聊里使用。")
+            yield event.plain_result(err or "")
             return
 
         user_id, page = self._parse_record_args(event)
@@ -384,12 +430,9 @@ class GroupLogPlugin(Star):
     @filter.command("入群统计", alias={"群统计"})
     async def cmd_stats(self, event: AstrMessageEvent):
         """统计入群、退群、净增。"""
-        if not await self._is_allowed(event):
-            yield event.plain_result(self._denied_text())
-            return
-        group_id = event.get_group_id()
+        group_id, err = await self._require_group_admin(event)
         if not group_id:
-            yield event.plain_result("这个指令只能在群聊里使用。")
+            yield event.plain_result(err or "")
             return
 
         days = self._parse_days(event, ("入群统计", "群统计"))
@@ -411,12 +454,9 @@ class GroupLogPlugin(Star):
     @filter.command("邀请榜", alias={"拉新榜"})
     async def cmd_invite_rank(self, event: AstrMessageEvent):
         """按邀请人统计拉新人数（仅 invite 入群）。"""
-        if not await self._is_allowed(event):
-            yield event.plain_result(self._denied_text())
-            return
-        group_id = event.get_group_id()
+        group_id, err = await self._require_group_admin(event)
         if not group_id:
-            yield event.plain_result("这个指令只能在群聊里使用。")
+            yield event.plain_result(err or "")
             return
 
         days = self._parse_days(event, ("邀请榜", "拉新榜"))
@@ -435,12 +475,9 @@ class GroupLogPlugin(Star):
     @filter.command("入群申请", alias={"加群申请"})
     async def cmd_applications(self, event: AstrMessageEvent):
         """查看加群申请与验证问答。"""
-        if not await self._is_allowed(event):
-            yield event.plain_result(self._denied_text())
-            return
-        group_id = event.get_group_id()
+        group_id, err = await self._require_group_admin(event)
         if not group_id:
-            yield event.plain_result("这个指令只能在群聊里使用。")
+            yield event.plain_result(err or "")
             return
 
         args = self._command_args(event, ("入群申请", "加群申请"))
@@ -459,6 +496,8 @@ class GroupLogPlugin(Star):
             rows = await store.recent_applications(
                 PLATFORM, group_id, self.page_size, offset
             )
+            ids = [str(row["user_id"]) for row in rows if row.get("user_id")]
+            nicknames = await store.nicknames_for(PLATFORM, group_id, ids)
             text = render_applications(
                 rows,
                 page=page,
@@ -467,6 +506,7 @@ class GroupLogPlugin(Star):
                 pending=pending,
                 offset=offset,
                 tz=self.tz,
+                nicknames=nicknames,
             )
         except Exception:
             logger.exception("查询加群申请失败：group=%s", group_id)
@@ -476,32 +516,34 @@ class GroupLogPlugin(Star):
     @filter.command("入群对账")
     async def cmd_reconcile(self, event: AstrMessageEvent):
         """拉取当前群成员，补录缺失成员并刷新昵称。"""
-        if not await self._is_allowed(event):
-            yield event.plain_result(self._denied_text())
-            return
-        group_id = event.get_group_id()
+        group_id, err = await self._require_group_admin(event)
         if not group_id:
-            yield event.plain_result("这个指令只能在群聊里使用。")
+            yield event.plain_result(err or "")
+            return
+        if group_id in self._reconciling_groups:
+            yield event.plain_result("本群正在对账中，请稍候。")
             return
 
-        members = await self._call_api(
-            event, "get_group_member_list", timeout=60, group_id=group_id
-        )
-        if not isinstance(members, list):
-            yield event.plain_result("获取群成员列表失败，请确认机器人有权限后重试。")
-            return
-
-        now = int(time.time())
-        imported = 0
+        self._reconciling_groups.add(group_id)
         try:
+            members = await self._call_api(
+                event, "get_group_member_list", timeout=60, group_id=group_id
+            )
+            if not isinstance(members, list):
+                yield event.plain_result("获取群成员列表失败，请确认机器人有权限后重试。")
+                return
+
+            now = int(time.time())
+            imported = 0
             store = self._get_store()
             active = await store.active_user_ids(PLATFORM, group_id)
             active_updates: list[tuple[str, str | None, str | None]] = []
+            import_updates: list[tuple[str, str | None, str | None]] = []
             for member in members:
                 if not isinstance(member, dict):
                     continue
                 user_id = str(member.get("user_id") or "").strip()
-                if not user_id:
+                if not user_id or user_id == "0":
                     continue
                 nickname = str(member.get("nickname") or "").strip() or None
                 card = str(member.get("card") or "").strip() or None
@@ -524,8 +566,14 @@ class GroupLogPlugin(Star):
                         PLATFORM, normalized, card or nickname, None
                     ):
                         imported += 1
+                    if nickname or card:
+                        import_updates.append((user_id, nickname, card))
                 else:
                     active_updates.append((user_id, nickname, card))
+            if import_updates:
+                await store.refresh_member_nicknames(
+                    PLATFORM, group_id, import_updates
+                )
             refreshed = await store.refresh_member_nicknames(
                 PLATFORM, group_id, active_updates
             )
@@ -536,6 +584,8 @@ class GroupLogPlugin(Star):
         except Exception:
             logger.exception("对账失败：group=%s", group_id)
             text = "对账失败，已记录日志。"
+        finally:
+            self._reconciling_groups.discard(group_id)
         yield event.plain_result(text)
 
     @filter.command("入群帮助", alias={"群记录帮助"})
@@ -549,13 +599,17 @@ class GroupLogPlugin(Star):
         self, event: AstrMessageEvent, names: tuple[str, ...]
     ) -> list[str]:
         text = re.sub(r"\s+", " ", (event.get_message_str() or "").strip())
-        text = text.lstrip("/").strip()
-        for name in sorted(names, key=len, reverse=True):
-            if text == name:
-                return []
-            if text.startswith(name + " "):
-                return text[len(name) + 1 :].split()
-        return text.split() if text else []
+        if not text:
+            return []
+        pattern = "|".join(
+            re.escape(name) for name in sorted(names, key=len, reverse=True)
+        )
+        match = re.search(rf"(?:^|[\s/!！.。]+)(?:{pattern})(?:\s*(.*))?$", text)
+        if not match:
+            # 某些版本/配置下 message_str 可能已经剥掉了指令名，此时把剩余文本当参数。
+            return text.split() if text else []
+        rest = (match.group(1) or "").strip()
+        return rest.split() if rest else []
 
     def _at_user(self, event: AstrMessageEvent) -> str | None:
         self_id = self._self_id(event)
@@ -588,7 +642,7 @@ class GroupLogPlugin(Star):
         if not args:
             return None, 1
         token = args[0]
-        if token in ("帮助", "help", "?"):
+        if token in ("帮助", "help", "?", "？"):
             return None, 0
         if token.isdigit():
             if len(token) >= 5:
